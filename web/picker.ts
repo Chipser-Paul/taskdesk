@@ -729,3 +729,35 @@ export function splitPicks(text: string): { body: string; picks: PickedShown[] }
   }
   return { body: (text.slice(0, at).replace(/\n+$/, '') + after).trim(), picks };
 }
+
+/** Reconstructs a minimal `Picked` from a sent message's `PickedShown` summary so rewind/edit can restore its chip. */
+export function pickedFromShown(p: PickedShown): Picked {
+  const tagMatch = /^<([a-zA-Z0-9-]+)/.exec(p.what.trim());
+  const sourceMatch = /^(.*?):(\d+)(?::(\d+))?$/.exec(p.source);
+  return {
+    url: p.url,
+    title: '',
+    tag: tagMatch?.[1] ?? 'element',
+    classes: [],
+    selector: p.selector || p.what,
+    path: p.selector || '',
+    text: '',
+    html: p.what,
+    rect: { x: 0, y: 0, width: 0, height: 0 },
+    visible: { x: 0, y: 0, width: 0, height: 0 },
+    viewport: { width: 0, height: 0 },
+    dpr: 1,
+    styles: {},
+    ...(p.source
+      ? {
+          component: {
+            framework: 'react',
+            chain: [],
+            file: sourceMatch ? sourceMatch[1] : p.source,
+            ...(sourceMatch ? { line: Number(sourceMatch[2]) } : {}),
+            ...(sourceMatch?.[3] ? { column: Number(sourceMatch[3]) } : {}),
+          },
+        }
+      : {}),
+  };
+}

@@ -4,6 +4,7 @@ import { withFace } from "./botface.ts";
 import { BotFace, parseFace } from "./BotFace.tsx";
 import { deferSend, keptKey, RefChips, useAttachments } from "./Attach.tsx";
 import { dropRef, goneRefs, imageRef, insertRef, refParts, splitAttachments } from "./imagerefs.ts";
+import { parseMessageForRestore, shiftImageRefs } from "./restore.ts";
 import { DictationState, useDictationBox, useVoice, VoiceBar, VoiceError, VoiceHead, VoiceLive, VoiceMic, VOICE_CANCEL, VOICE_RETRY, isVoiceCancelKey, isVoiceKey, isVoiceRetryKey } from "./Voice.tsx";
 import { around, dictate, takeWorking, type Dictated } from "./voicetext.ts";
 import { cancelableVoice, retryableVoice, type Recording } from "./voice.ts";
@@ -2012,21 +2013,22 @@ export function Chat(props: {
       setDraft((cur) => dropRef(cur, n));
     },
   }, keptKey(task.id));
-  // Edit a queued message (like Claude's desktop app): it leaves the queue and comes back into the reply box, with its
-  // quote above the box and its files as tiles (images renumbered after those already there); text in the box stays below.
+  // Restore a queued or rewound message back into the reply box, with its quote above the box and its files/picks
+  // as chips/tiles (images renumbered after those already there); text in the box stays below.
+  const restoreIntoComposer = (rawText: string, sourceEventId?: string) => {
+    const { files: restoredFiles, pickOnly, quote: q, body } = parseMessageForRestore(rawText);
+    const before = restoredFiles.length || pickOnly.length ? files.restore(restoredFiles, pickOnly) : 0;
+    if (q) setQuote({ ...q, id: sourceOf(quotable, q, sourceEventId)?.id ?? "" });
+    const text = shiftImageRefs(body, before);
+    setDraft((cur) => (cur.trim() ? `${text}\n\n${cur}` : text));
+    onOpenComposer();
+  };
+  // Edit a queued message (like Claude's desktop app): it leaves the queue and comes back into the reply box.
   const editQueued = (ev: Extract<ChatEvent, { kind: "user" }>) => {
     if (ev.local) {
       if (props.onDiscardUnsent?.(ev.id) == null) return;
     } else cancelQueued(ev.id);
-    const { files: paths, refs } = splitAttachments(ev.text);
-    const images = [...refs.entries()].sort((a, b) => a[0] - b[0]).map(([, path]) => path);
-    const others = paths.filter((p) => !images.includes(p));
-    const before = paths.length ? files.restore([...images.map((path) => ({ path, image: true })), ...others.map((path) => ({ path, image: false }))]) : 0;
-    const { quote: q, body } = splitQuote(bodyOf(ev.text));
-    if (q) setQuote({ ...q, id: sourceOf(quotable, q, ev.id)?.id ?? "" });
-    const text = (q ? body.trim() : bodyOf(ev.text)).replace(/\[image[ \u00A0]#(\d+)\]/g, (_, n: string) => imageRef(Number(n) + before));
-    setDraft((cur) => (cur.trim() ? `${text}\n\n${cur}` : text));
-    onOpenComposer();
+    restoreIntoComposer(ev.text, ev.id);
   };
   // A label deleted from the text (select and delete, cut) takes its image out of the strip above, like its X does.
   useEffect(() => {
@@ -2661,13 +2663,7 @@ export function Chat(props: {
           onClose={() => setRewindAt(null)}
           onRestored={(text, conversation) => {
             if (!conversation) return;
-            // The rewound message comes back into the box; text already there stays below it.
-            // A reply's quote comes back above the box, not as text in it (quote.ts).
-            const { quote: q, body } = splitQuote(bodyOf(text));
-            if (q) setQuote({ ...q, id: sourceOf(quotable, q)?.id ?? "" });
-            const restored = q ? body.trim() : bodyOf(text);
-            setDraft((cur) => (cur.trim() ? `${restored}\n\n${cur}` : restored));
-            onOpenComposer();
+            restoreIntoComposer(text);
           }}
         />
       )}

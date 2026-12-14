@@ -83,15 +83,32 @@ export function useAttachments(hooks: RefHooks = {}, keep?: string) {
     }
   }, []);
 
-  /** Files already uploaded come back into the box (a queued message taken back to edit). The text already names its
-   *  images, so no "[image #n]" goes in; returns how many images were there before, to number the new ones after. */
-  const restore = useCallback((files: { path: string; image: boolean }[]) => {
+  /** Files already uploaded (and optional picked-element metadata) come back into the box (rewind or queued edit).
+   *  The text already names its images, so no "[image #n]" goes in; returns how many images were there before, to
+   *  number the new ones after. */
+  const restore = useCallback((files: { path: string; image: boolean; pick?: Picked }[], pickOnly: Picked[] = []) => {
     const before = imageCount.current;
     const now = Date.now();
-    const back: Item[] = files.map((f, i) => {
-      const name = f.path.split('/').pop() || f.path;
-      return { key: `back-${now}-${i}`, name, size: 0, upload: { path: f.path, name, size: 0 }, ...(f.image ? { preview: mediaSrc(f.path) } : {}) };
-    });
+    const back: Item[] = [
+      ...files.map((f, i) => {
+        const name = f.path.split('/').pop() || f.path;
+        return {
+          key: `back-${now}-${i}`,
+          name,
+          size: 0,
+          upload: { path: f.path, name, size: 0 },
+          ...(f.image ? { preview: mediaSrc(f.path) } : {}),
+          ...(f.pick ? { pick: f.pick } : {}),
+        };
+      }),
+      ...pickOnly.map((pick, i) => ({
+        key: `back-pick-${now}-${i}`,
+        name: pick.selector,
+        size: 0,
+        pick,
+        pickOnly: true,
+      })),
+    ];
     imageCount.current += back.filter((it) => it.preview).length;
     setItems((list) => [...list, ...back]);
     return before;
