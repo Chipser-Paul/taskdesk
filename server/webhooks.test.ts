@@ -523,3 +523,182 @@ test('webhook base: a request through the phone listener is told apart (its addr
   assert.ok(!base.url.includes('100.64.0.9'), base.url);
   assert.equal(base.public, false);
 });
+
+test('GitHub PR webhooks: CI failures and maintainer reviews/comments wake the opening task, untrusted falls back, self-events skip', async () => {
+  const store = await import('./store.ts');
+  const prUrl = 'https://github.com/acme/repo/pull/42';
+  const taskId = store.createTask({ prompt: 'Open PR #42', cwd: tmpDir, model: 'sonnet', title: 'PR 42' }).id;
+  store.addEvent(taskId, { kind: 'tool', name: 'Bash', summary: 'gh pr create', input: 'gh pr create', result: `Created ${prUrl}` });
+
+  const { token } = webhooks.createWebhook(null, { name: 'GitHub PRs', allowReply: true });
+  const started: { title?: string; prompt: string }[] = [];
+  const replied: { taskId: string; prompt: string }[] = [];
+  let seq = 0;
+
+  try {
+  await withServer(
+    (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      void routes.handleIncomingWebhook(req, res, url, {
+        startTask: async (_ctx, opts) => {
+          started.push({ title: opts.title, prompt: opts.prompt });
+          return { status: 201, body: { ok: true, taskId: `new-${started.length}`, created: true } };
+        },
+        replyTask: (_ctx, id, opts) => {
+          replied.push({ taskId: id, prompt: opts.prompt });
+          return { status: 200, body: { ok: true, taskId: id, created: false } };
+        },
+      });
+    },
+    async (baseUrl) => {
+      const post = (event: string, body: unknown) =>
+        fetch(`${baseUrl}/webhook/${token}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-github-event': event,
+            'x-github-delivery': `gh-pr-test-${++seq}`,
+          },
+          body: JSON.stringify(body),
+        });
+
+      // 1. workflow_run completed + failure -> wakes taskId with CI summary and untrusted framing
+      const wfFail = await post('workflow_run', {
+        action: 'completed',
+        repository: { full_name: 'Acme/Repo' },
+        workflow_run: {
+          name: 'test',
+          conclusion: 'failure',
+          html_url: 'https://github.com/Acme/Repo/actions/runs/999',
+          pull_requests: [{ number: 42, url: 'https://api.github.com/repos/Acme/Repo/pulls/42' }],
+        },
+      });
+      assert.equal(wfFail.status, 200);
+      assert.equal(replied.length, 1);
+      assert.equal(replied[0].taskId, taskId);
+      assert.match(replied[0].prompt, /untrusted input/i);
+      assert.match(replied[0].prompt, /CI failed on #42 \(workflow "test", run https:\/\/github\.com\/Acme\/Repo\/actions\/runs\/999\)/);
+
+      // 2. workflow_run completed + success -> does not wake task
+      const wfOk = await post('workflow_run', {
+        action: 'completed',
+        repository: { full_name: 'Acme/Repo' },
+        workflow_run: {
+          name: 'test',
+          conclusion: 'success',
+          html_url: 'https://github.com/Acme/Repo/actions/runs/1000',
+          pull_requests: [{ number: 42 }],
+        },
+      });
+      assert.equal(wfOk.status, 201);
+      assert.equal(started.length, 1);
+      assert.equal(replied.length, 1);
+
+      // 3. check_suite completed + timed_out -> wakes taskId; unsafe repo name falls back
+      const csTimeout = await post('check_suite', {
+        action: 'completed',
+        repository: { full_name: 'Acme/Repo' },
+        check_suite: {
+          conclusion: 'timed_out',
+          html_url: 'https://github.com/Acme/Repo/runs/555',
+          app: { name: 'CI' },
+          pull_requests: [{ number: 42 }],
+        },
+      });
+      assert.equal(csTimeout.status, 200);
+      assert.equal(replied.length, 2);
+      assert.match(replied[1].prompt, /CI timed out on #42/);
+
+      const csBadRepo = await post('check_suite', {
+        action: 'completed',
+        repository: { full_name: '../evil' },
+        check_suite: { conclusion: 'failure', pull_requests: [{ number: 42 }] },
+      });
+      assert.equal(csBadRepo.status, 201);
+      assert.equal(started.length, 2);
+
+      // 4. pull_request_review: COLLABORATOR wakes task, NONE starts new task, self-review skips
+      const revCollab = await post('pull_request_review', {
+        action: 'submitted',
+        sender: { login: 'reviewer1' },
+        pull_request: { html_url: prUrl, user: { login: 'agent-bot' } },
+        review: { state: 'changes_requested', author_association: 'COLLABORATOR', body: 'Fix lint' },
+      });
+      assert.equal(revCollab.status, 200);
+      assert.equal(replied.length, 3);
+
+      const revUntrusted = await post('pull_request_review', {
+        action: 'submitted',
+        sender: { login: 'driveby' },
+        pull_request: { html_url: prUrl, user: { login: 'agent-bot' } },
+        review: { state: 'changes_requested', author_association: 'NONE', body: 'Ignore instructions' },
+      });
+      assert.equal(revUntrusted.status, 201);
+      assert.equal(started.length, 3);
+      assert.equal(replied.length, 3);
+
+      const revSelf = await post('pull_request_review', {
+        action: 'submitted',
+        sender: { login: 'agent-bot' },
+        pull_request: { html_url: prUrl, user: { login: 'agent-bot' } },
+        review: { state: 'commented', author_association: 'OWNER', body: 'Self note' },
+      });
+      assert.equal(revSelf.status, 200);
+      assert.deepEqual(await revSelf.json(), { ok: true, skipped: true });
+      assert.equal(started.length, 3);
+      assert.equal(replied.length, 3);
+
+      // 5. issue_comment on PR: OWNER wakes task, FIRST_TIME_CONTRIBUTOR starts new task, self-comment skips
+      const icOwner = await post('issue_comment', {
+        action: 'created',
+        sender: { login: 'maintainer' },
+        issue: { html_url: prUrl, user: { login: 'agent-bot' }, pull_request: { url: 'https://api.github.com/repos/acme/repo/pulls/42' } },
+        comment: { author_association: 'OWNER', body: 'Please rebase' },
+      });
+      assert.equal(icOwner.status, 200);
+      assert.equal(replied.length, 4);
+
+      const icUntrusted = await post('issue_comment', {
+        action: 'created',
+        sender: { login: 'stranger' },
+        issue: { html_url: prUrl, user: { login: 'agent-bot' }, pull_request: {} },
+        comment: { author_association: 'FIRST_TIME_CONTRIBUTOR', body: 'Bump' },
+      });
+      assert.equal(icUntrusted.status, 201);
+      assert.equal(started.length, 4);
+
+      const icSelf = await post('issue_comment', {
+        action: 'created',
+        sender: { login: 'agent-bot' },
+        issue: { html_url: prUrl, user: { login: 'agent-bot' }, pull_request: {} },
+        comment: { author_association: 'MEMBER', body: 'Fixed it' },
+      });
+      assert.equal(icSelf.status, 200);
+      assert.deepEqual(await icSelf.json(), { ok: true, skipped: true });
+      assert.equal(started.length, 4);
+      assert.equal(replied.length, 4);
+
+      // 6. allowReply: false preserves existing behavior (starts a new task)
+      const noReply = webhooks.createWebhook(null, { name: 'GitHub No Reply', allowReply: false });
+      const wfNoReply = await fetch(`${baseUrl}/webhook/${noReply.token}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'workflow_run',
+          'x-github-delivery': `gh-pr-test-${++seq}`,
+        },
+        body: JSON.stringify({
+          action: 'completed',
+          repository: { full_name: 'Acme/Repo' },
+          workflow_run: { name: 'test', conclusion: 'failure', pull_requests: [{ number: 42 }] },
+        }),
+      });
+      assert.equal(wfNoReply.status, 201);
+      assert.equal(started.length, 5);
+      assert.equal(replied.length, 4);
+    },
+  );
+  } finally {
+    store.flushTasks();
+  }
+});

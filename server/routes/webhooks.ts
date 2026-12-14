@@ -187,9 +187,18 @@ export async function handleIncomingWebhook(
     const replyTask = deps.replyTask ?? replyTaskFromWebhook;
 
     const result = await asPerson(rec.person, async () => {
+      if (rec.allowReply && payload.githubRouting?.kind === 'skip') {
+        return { status: 200, body: { ok: true, skipped: true } };
+      }
       // With replies allowed, a delivery that names a link one of the person's open tasks produced (its PR, issue,
       // deploy) goes into that task instead of starting one.
-      const hit = !payload.taskId && rec.allowReply ? taskForLinks(rec.person, deliveryLinks(payload.text)) : null;
+      const links =
+        payload.githubRouting?.kind === 'new-only'
+          ? []
+          : payload.githubRouting?.kind === 'links'
+            ? payload.githubRouting.links
+            : deliveryLinks(payload.text);
+      const hit = !payload.taskId && rec.allowReply ? taskForLinks(rec.person, links) : null;
       if (hit) return replyTask(ctx, hit.taskId, { prompt: formatWebhookPrompt(rec.name, payload, hit.link), webhookName: rec.name });
       if (payload.taskId) {
         if (!rec.allowReply) {

@@ -48,12 +48,15 @@ export type WebhookRecord = {
 
 export type PublicWebhook = Omit<WebhookRecord, 'tokenHash'>;
 
+export type GitHubRouting = { kind: 'skip' } | { kind: 'new-only' } | { kind: 'links'; links: string[] };
+
 export type WebhookPayload = {
   title?: string;
   text: string;
   cwd?: string;
   taskId?: string;
   source?: string;
+  githubRouting?: GitHubRouting;
 };
 
 function storePath(): string {
@@ -278,12 +281,112 @@ function pick(obj: Record<string, unknown>, dotted: string): unknown {
   return dotted.split('.').reduce<unknown>((v, k) => (v && typeof v === 'object' ? (v as Record<string, unknown>)[k] : undefined), obj);
 }
 
+const WRITE_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const SAFE_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function safeRepo(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const repo = raw.trim();
+  if (!SAFE_REPO.test(repo)) return null;
+  const [owner, name] = repo.split('/');
+  if (owner === '.' || owner === '..' || name === '.' || name === '..') return null;
+  return repo.toLowerCase();
+}
+
+function loginOf(v: unknown): string {
+  const rec = asRecord(v);
+  return typeof rec?.login === 'string' ? rec.login.trim().toLowerCase() : '';
+}
+
+/** GitHub PR-event routing & safety guards (#2079):
+ *  - workflow_run / check_suite: synthesize PR URLs only on completed failure/timed_out runs.
+ *  - pull_request_review / issue_comment on a PR: skip self-events from the PR author (no loops), and require
+ *    OWNER/MEMBER/COLLABORATOR association to wake an existing task (others fall back to a new task). */
+function githubDeliveryRouting(
+  obj: Record<string, unknown>,
+  ev: WebhookEvent,
+): { routing?: GitHubRouting; summary?: string } {
+  const action = typeof obj.action === 'string' ? obj.action : '';
+
+  if (ev.event === 'workflow_run' || ev.event === 'check_suite') {
+    const runObj = asRecord(ev.event === 'workflow_run' ? obj.workflow_run : obj.check_suite);
+    const conclusion = typeof runObj?.conclusion === 'string' ? runObj.conclusion : '';
+    if (action !== 'completed' || (conclusion !== 'failure' && conclusion !== 'timed_out')) {
+      return { routing: { kind: 'new-only' } };
+    }
+    const repo = safeRepo(asRecord(obj.repository)?.full_name);
+    const prs = Array.isArray(runObj?.pull_requests) ? runObj.pull_requests : [];
+    const links: string[] = [];
+    const nums: number[] = [];
+    if (repo) {
+      for (const item of prs) {
+        const num = asRecord(item)?.number;
+        if (typeof num === 'number' && Number.isInteger(num) && num > 0) {
+          const url = `https://github.com/${repo}/pull/${num}`;
+          if (!links.includes(url)) {
+            links.push(url);
+            nums.push(num);
+          }
+        }
+      }
+    }
+    if (!links.length) return { routing: { kind: 'new-only' } };
+    const status = conclusion === 'timed_out' ? 'timed out' : 'failed';
+    const runUrl = typeof runObj?.html_url === 'string' ? runObj.html_url : '';
+    const label =
+      ev.event === 'workflow_run'
+        ? `workflow "${typeof runObj?.name === 'string' && runObj.name.trim() ? runObj.name.trim() : 'workflow'}"`
+        : `${typeof asRecord(runObj?.app)?.name === 'string' && String(asRecord(runObj?.app)?.name).trim() ? String(asRecord(runObj?.app)?.name).trim() : 'check suite'}`;
+    const prList = nums.map((n) => `#${n}`).join(', ');
+    const summary = `CI ${status} on ${prList} (${label}${runUrl ? `, run ${runUrl}` : ''})`;
+    return { routing: { kind: 'links', links }, summary };
+  }
+
+  if (ev.event === 'pull_request_review') {
+    const review = asRecord(obj.review);
+    const pr = asRecord(obj.pull_request);
+    const senderLogin = loginOf(obj.sender);
+    const prAuthor = loginOf(pr?.user);
+    if (senderLogin && prAuthor && senderLogin === prAuthor) {
+      return { routing: { kind: 'skip' } };
+    }
+    const state = typeof review?.state === 'string' ? review.state : '';
+    if (action !== 'submitted' || (state !== 'changes_requested' && state !== 'commented')) {
+      return { routing: { kind: 'new-only' } };
+    }
+    const assoc = typeof review?.author_association === 'string' ? review.author_association : '';
+    if (!WRITE_ASSOCIATIONS.has(assoc)) return { routing: { kind: 'new-only' } };
+    return {};
+  }
+
+  if (ev.event === 'issue_comment') {
+    const issue = asRecord(obj.issue);
+    if (action !== 'created' || !asRecord(issue?.pull_request)) return {};
+    const senderLogin = loginOf(obj.sender);
+    const prAuthor = loginOf(issue?.user);
+    if (senderLogin && prAuthor && senderLogin === prAuthor) {
+      return { routing: { kind: 'skip' } };
+    }
+    const comment = asRecord(obj.comment);
+    const assoc = typeof comment?.author_association === 'string' ? comment.author_association : '';
+    if (!WRITE_ASSOCIATIONS.has(assoc)) return { routing: { kind: 'new-only' } };
+    return {};
+  }
+
+  return {};
+}
+
 /** A sender's own JSON as a task: what happened as the title, the payload itself (API links and account pages left
  *  out, cut to size) as the text. It stays untrusted input like any other webhook text. */
 function eventPayload(obj: Record<string, unknown>, ev: WebhookEvent): WebhookPayload {
   const action = pick(obj, 'action') ?? pick(obj, 'data.action');
   const subject = SUBJECTS.map((p) => pick(obj, p)).find((v) => typeof v === 'string' && v.trim());
   const title = `${ev.sender} ${ev.event}${typeof action === 'string' ? ` ${action}` : ''}${subject ? `: ${String(subject).trim()}` : ''}`;
+  const gh = ev.sender === 'GitHub' ? githubDeliveryRouting(obj, ev) : {};
   // GitHub repeats dozens of API links in every object (`*_url`, and `url` on api.github.com); the web link (GitHub's
   // `html_url`, Sentry's `web_url`) is the one worth reading. An account's page is left out too: every delivery names who sent it, so that link would
   // send it into any task that once printed it (taskForLinks).
@@ -296,8 +399,14 @@ function eventPayload(obj: Record<string, unknown>, ev: WebhookEvent): WebhookPa
     },
     1,
   );
+  if (gh.summary) text = `${gh.summary}\n\n${text}`;
   if (text.length > WEBHOOK_MAX_TEXT) text = `${text.slice(0, WEBHOOK_MAX_TEXT - 40)}\n… (cut: the payload was longer)`;
-  return { title: title.replace(/\s+/g, ' ').slice(0, WEBHOOK_MAX_TITLE), text, source: ev.sender };
+  return {
+    title: title.replace(/\s+/g, ' ').slice(0, WEBHOOK_MAX_TITLE),
+    text,
+    source: ev.sender,
+    ...(gh.routing ? { githubRouting: gh.routing } : {}),
+  };
 }
 
 export function parseWebhookPayload(
